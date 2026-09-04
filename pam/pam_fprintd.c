@@ -32,13 +32,9 @@
 #include <syslog.h>
 #include <errno.h>
 
-#include <pthread.h>
-
 #include <libintl.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-login.h>
-#include <signal.h>
-#include <sys/signalfd.h>
 #include <poll.h>
 #include <termios.h>
 
@@ -56,6 +52,7 @@
 #define DEFAULT_MAX_TRIES 3
 #define DEFAULT_TIMEOUT 30
 #define MIN_TIMEOUT 10
+#define MAX_PASSWORD_LEN 4096
 
 #define DEBUG_MATCH "debug="
 #define MAX_TRIES_MATCH "max-tries="
@@ -201,7 +198,6 @@ typedef struct
   char         *driver;
 
   bool          stop_got_pw;
-  pid_t         ppid;
 } verify_data;
 
 static void
@@ -379,31 +375,15 @@ verify_started_cb (sd_bus_message *m,
   return 1;
 }
 
-static void
-fd_cleanup (int *fd)
-{
-  if (*fd >= 0)
-    close (*fd);
-}
-
-typedef int fd_int;
-PF_DEFINE_AUTO_CLEAN_FUNC (fd_int, fd_cleanup);
-
-static bool has_recieved_sigusr1 = false;
-static void
-handle_sigusr1 (int sig)
-{
-    has_recieved_sigusr1 = true;
-}
-
 static int
-do_verify (sd_bus *bus, verify_data *data)
+do_verify_inner (sd_bus *bus, verify_data *data)
 {
   pf_autoptr (sd_bus_slot) verify_status_slot = NULL;
   pf_autoptr (sd_bus_slot) verify_finger_selected_slot = NULL;
   pf_autofree char *scan_type = NULL;
-  sigset_t signals;
-  fd_int signal_fd = -1;
+  char pw_buf[MAX_PASSWORD_LEN];
+  size_t pw_len = 0;
+  int pw_fd = isatty (STDIN_FILENO) ? STDIN_FILENO : -1;
   int r;
 
   /* Get some properties for the device */
@@ -454,11 +434,6 @@ do_verify (sd_bus *bus, verify_data *data)
                        verify_finger_selected,
                        data);
 
-  sigemptyset (&signals);
-  sigaddset (&signals, SIGINT);
-  sigaddset (&signals, SIGUSR1);
-  signal_fd = signalfd (signal_fd, &signals, SFD_NONBLOCK);
-
   while (data->max_tries > 0)
     {
       uint64_t verification_end = ULONG_MAX;
@@ -496,37 +471,36 @@ do_verify (sd_bus *bus, verify_data *data)
 
       for (;;)
         {
-          struct signalfd_siginfo siginfo;
           int64_t wait_time;
 
           wait_time = verification_end - now ();
           if (wait_time <= 0 || data->stop_got_pw)
             break;
 
-          if (read (signal_fd, &siginfo, sizeof (siginfo)) > 0)
-            {
-              if (debug)
-                pam_syslog (data->pamh, LOG_DEBUG, "Received signal %d during verify", siginfo.ssi_signo);
-
-              /* The only way for this to happen is if we received SIGINT. */
-              return PAM_AUTHINFO_UNAVAIL;
-            }
-
           r = sd_bus_process (bus, NULL);
           if (r < 0)
             break;
           if (data->verify_ret != PAM_INCOMPLETE)
             break;
-          if (!data->verify_started)
-            continue;
           if (data->result != NULL)
             break;
           if (r == 0)
             {
-              struct pollfd fds[2] = {
-                { sd_bus_get_fd (bus), sd_bus_get_events (bus), 0 },
-                { signal_fd, POLLIN, 0 },
-              };
+              struct pollfd fds[2];
+              nfds_t nfds = 0;
+
+              fds[nfds].fd = sd_bus_get_fd (bus);
+              fds[nfds].events = sd_bus_get_events (bus);
+              fds[nfds].revents = 0;
+              nfds++;
+
+              if (pw_fd >= 0)
+                {
+                  fds[nfds].fd = pw_fd;
+                  fds[nfds].events = POLLIN;
+                  fds[nfds].revents = 0;
+                  nfds++;
+                }
 
               if (debug)
                 {
@@ -536,17 +510,64 @@ do_verify (sd_bus *bus, verify_data *data)
                               wait_time);
                 }
 
-              r = poll (fds, 2, wait_time / USEC_PER_MSEC);
+              r = poll (fds, nfds, wait_time / USEC_PER_MSEC);
               if (r < 0 && errno != EINTR)
                 {
                   pam_syslog (data->pamh, LOG_ERR, "Error waiting for events: %d", errno);
                   return PAM_AUTHINFO_UNAVAIL;
                 }
-              if (has_recieved_sigusr1)
+
+              if (pw_fd >= 0 && nfds > 1 && (fds[1].revents & POLLIN))
                 {
-                  if (debug)
-                      pam_syslog (data->pamh, LOG_DEBUG, "Got SIGUSR1: assuming pw recieved");
-                  return PAM_AUTHINFO_UNAVAIL;
+                  ssize_t nread = read (pw_fd, pw_buf + pw_len,
+                                        sizeof (pw_buf) - 1 - pw_len);
+
+                  if (nread > 0)
+                    {
+                      bool have_nl;
+                      bool buf_full;
+
+                      pw_len += nread;
+                      pw_buf[pw_len] = '\0';
+
+                      have_nl = strchr (pw_buf, '\n') != NULL;
+                      buf_full = pw_len >= sizeof (pw_buf) - 1;
+
+                      if (have_nl || buf_full)
+                        {
+                          char *nl = strchr (pw_buf, '\n');
+                          if (nl != NULL)
+                            *nl = '\0';
+
+                          if (pw_buf[0] != '\0')
+                            {
+                              if (pam_set_item (data->pamh, PAM_AUTHTOK, pw_buf) != PAM_SUCCESS)
+                                send_err_msg (data->pamh, _("Failed to store the password"));
+                              else
+                                {
+                                  data->stop_got_pw = true;
+                                  if (debug)
+                                    pam_syslog (data->pamh, LOG_DEBUG,
+                                                "Password received, stopping fingerprint verification");
+                                }
+                              pw_len = 0;
+                              pw_buf[0] = '\0';
+                              break;
+                            }
+
+                          /* Complete, but empty line: ignore and keep waiting. */
+                          pw_len = 0;
+                          pw_buf[0] = '\0';
+                        }
+                    }
+                  else
+                    {
+                      /* EOF or error reading stdin: stop offering the password prompt */
+                      if (debug)
+                        pam_syslog (data->pamh, LOG_DEBUG,
+                                    "stdin closed, continuing with fingerprint verification only");
+                      pw_fd = -1;
+                    }
                 }
             }
         }
@@ -611,6 +632,44 @@ do_verify (sd_bus *bus, verify_data *data)
     return PAM_MAXTRIES;
 
   return PAM_AUTH_ERR;
+}
+
+static int
+do_verify (sd_bus *bus, verify_data *data)
+{
+  struct termios saved_termios;
+  bool termios_saved = false;
+  int r;
+
+  if (isatty (STDIN_FILENO))
+    {
+      if (tcgetattr (STDIN_FILENO, &saved_termios) == 0)
+        {
+          struct termios new_termios = saved_termios;
+          termios_saved = true;
+          /* Don't echo the password while we offer the combined prompt. */
+          new_termios.c_lflag &= ~ECHO;
+          (void) tcsetattr (STDIN_FILENO, TCSANOW, &new_termios);
+        }
+
+      send_info_msg (data->pamh,
+                     _("Place your finger on the fingerprint reader or enter your password"));
+    }
+  else
+    {
+      send_info_msg (data->pamh, _("Place your finger on the fingerprint reader"));
+    }
+
+  r = do_verify_inner (bus, data);
+
+  if (termios_saved)
+    {
+      /* Restore the terminal state. TCSAFLUSH also discards any partially
+       * typed input so it doesn't leak into the shell after authentication. */
+      (void) tcsetattr (STDIN_FILENO, TCSAFLUSH, &saved_termios);
+    }
+
+  return r;
 }
 
 static size_t
@@ -733,20 +792,6 @@ name_owner_changed (sd_bus_message *m,
   return 0;
 }
 
-static void
-prompt_pw (void *d)
-{
-  verify_data *data = d;
-  char *pw;
-  pam_prompt (data->pamh, PAM_PROMPT_ECHO_OFF, &pw, "Enter Password or Place finger on fingerprint reader: \n");
-  pam_set_item (data->pamh, PAM_AUTHTOK, pw);
-  data->stop_got_pw = true;
-  if (debug)
-    pam_syslog (data->pamh, LOG_DEBUG, "PW received, Should be killing parent");
-  kill(data->ppid, SIGUSR1);
-  return;
-}
-
 static int
 do_auth (pam_handle_t *pamh, const char *username)
 {
@@ -784,22 +829,8 @@ do_auth (pam_handle_t *pamh, const char *username)
   if (claim_device (pamh, bus, data->dev, username))
     {
       data->stop_got_pw = false;
-      data->ppid = getpid();
-
-      signal (SIGUSR1, handle_sigusr1);
-
-      pthread_t pw_prompt_thread;
-      if (pthread_create (&pw_prompt_thread, NULL, (void*) &prompt_pw, data) != 0)
-        send_err_msg (pamh, _("Failed to create thread"));
 
       int ret = do_verify(bus, data);
-      pthread_cancel (pw_prompt_thread);
-
-      /* Authenticating with fingerprint doesn't re-enable echo, so we have to */
-      struct termios term;
-      tcgetattr(fileno(stdin), &term);
-      term.c_lflag |= ECHO;
-      tcsetattr(fileno(stdin), 0, &term);
 
       /* Simply disconnect from bus if we return PAM_SUCCESS */
       if (ret != PAM_SUCCESS)

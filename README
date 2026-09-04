@@ -3,11 +3,33 @@ password and fingerprint behaviour present in pam_thinkfinger. It
 was called a 'gross hack' by the fprintd developers in their README
 for the PAM module, but it works, and I am not beneath using it.
 
-Compilation uses meson/ninja. Configure with "meson-build . build"
-and run "meson compile -C build" to compile. To install, move the
-generated pam_fprintd_grosshack.so to the correct directory on the
-system. Alternatively, Arch users can install pam-fprint-grosshack
-from the AUR.
+Compilation uses meson/ninja. Configure with `meson setup build` and
+run `meson compile -C build` to compile. Note that the test suite
+requires `pam_wrapper`, so if you only want to build the PAM module
+and `pam_wrapper` is not installed, that dependency is the only thing
+stopping `meson setup`. To install, move the generated
+pam_fprintd_grosshack.so to the correct directory on the system.
+Alternatively, Arch users can install pam-fprint-grosshack from the
+AUR.
+
+Implementation notes
+--------------------
+
+The simultaneous password/fingerprint behaviour is implemented in a
+single thread. The main verification loop multiplexes the fprintd
+D-Bus connection and stdin with `poll()`: a typed password is read
+directly and stored with `pam_set_item(PAM_AUTHTOK, ...)`, while the
+fingerprint is verified over D-Bus in the same loop. Whichever comes
+first wins, and a timeout falls back to the password path.
+
+An earlier version spawned a separate thread that blocked inside
+`pam_prompt()` and then killed it with `pthread_cancel()`. Forced
+stack unwinding of a cancelled thread is unsafe across the *caller's*
+PAM conversation code, and crashes (SIGABRT, "FATAL: exception not
+rethrown") when that conversation is not C — e.g. sudo-rs, whose
+Rust stack frames cannot be unwound by the C unwinder. The current
+implementation never calls `pthread_cancel()` and never unwinds into
+application code, so it is safe with Rust-based PAM consumers too.
 
 To use this module, add the following lines to the appropriate files
 in /etc/pam.d/ (i.e. /etc/pam.d/system-auth for any use):

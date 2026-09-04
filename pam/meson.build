@@ -16,7 +16,6 @@ pam_fprintd = shared_module('pam_fprintd_grosshack',
     dependencies: [
         libsystemd_dep,
         pam_dep,
-        pthread_dep,
     ],
     c_args: [
         '-DLOCALEDIR="@0@"'.format(localedir),
