@@ -31,3 +31,9 @@ Notes (this fork):
   pthread_cancel() approach crashes (SIGABRT) when the calling PAM
   application's conversation is written in a non-C language such as
   Rust (e.g. sudo-rs). See the repository README for details.
+* The `prompt-first` option makes the module ask the PAM conversation
+  for the password before starting fingerprint verification. Use it
+  for applications that pass the password through the conversation
+  instead of stdin (e.g. swaylock); otherwise the password path is
+  only reached after the fingerprint timeout. Do not use it for
+  terminal applications such as sudo.

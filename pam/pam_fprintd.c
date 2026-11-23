@@ -59,6 +59,7 @@
 #define TIMEOUT_MATCH "timeout="
 
 static bool debug = false;
+static bool prompt_first = false;
 static unsigned max_tries = DEFAULT_MAX_TRIES;
 static unsigned timeout = DEFAULT_TIMEOUT;
 
@@ -203,6 +204,9 @@ typedef struct
 static void
 verify_data_free (verify_data *data)
 {
+  if (data == NULL)
+    return;
+
   free (data->result);
   free (data->driver);
   free (data->dev);
@@ -383,7 +387,7 @@ do_verify_inner (sd_bus *bus, verify_data *data)
   pf_autofree char *scan_type = NULL;
   char pw_buf[MAX_PASSWORD_LEN];
   size_t pw_len = 0;
-  int pw_fd = isatty (STDIN_FILENO) ? STDIN_FILENO : -1;
+  int pw_fd = (!prompt_first && isatty (STDIN_FILENO)) ? STDIN_FILENO : -1;
   int r;
 
   /* Get some properties for the device */
@@ -634,6 +638,39 @@ do_verify_inner (sd_bus *bus, verify_data *data)
   return PAM_AUTH_ERR;
 }
 
+/* Some applications (notably swaylock) never expose the password on stdin:
+ * they hand it to us through the PAM conversation, where it is already
+ * available by the time pam_authenticate() is called.  Ask the conversation
+ * for it up front so that a typed password is checked immediately instead of
+ * after the fingerprint timeout.  Returns true when a non-empty password was
+ * stored in PAM_AUTHTOK. */
+static bool
+get_conversation_password (pam_handle_t *pamh)
+{
+  char *pw = NULL;
+  bool got = false;
+
+  if (pam_prompt (pamh, PAM_PROMPT_ECHO_OFF, &pw, "%s", _("Password: ")) != PAM_SUCCESS)
+    return false;
+
+  if (pw != NULL && pw[0] != '\0')
+    {
+      if (pam_set_item (pamh, PAM_AUTHTOK, pw) == PAM_SUCCESS)
+        got = true;
+      else
+        send_err_msg (pamh, _("Failed to store the password"));
+    }
+  else
+    {
+      /* Empty password: drop any stale token so pam_unix does not reuse it. */
+      (void) pam_set_item (pamh, PAM_AUTHTOK, NULL);
+    }
+
+  free (pw);
+
+  return got;
+}
+
 static int
 do_verify (sd_bus *bus, verify_data *data)
 {
@@ -641,7 +678,13 @@ do_verify (sd_bus *bus, verify_data *data)
   bool termios_saved = false;
   int r;
 
-  if (isatty (STDIN_FILENO))
+  if (prompt_first)
+    {
+      /* The password was already requested in do_auth(); an empty answer
+       * means the user wants to use the fingerprint reader. */
+      send_info_msg (data->pamh, _("Place your finger on the fingerprint reader"));
+    }
+  else if (isatty (STDIN_FILENO))
     {
       if (tcgetattr (STDIN_FILENO, &saved_termios) == 0)
         {
@@ -799,6 +842,13 @@ do_auth (pam_handle_t *pamh, const char *username)
   pf_autoptr (sd_bus) bus = NULL;
   pf_autoptr (sd_bus_slot) name_owner_changed_slot = NULL;
 
+  /* If the application already holds the password (swaylock passes it
+   * through the conversation instead of stdin), use it right away and skip
+   * the fingerprint device entirely.  An empty password means "fingerprint
+   * only" and falls through to the normal verification path. */
+  if (prompt_first && get_conversation_password (pamh))
+    return PAM_IGNORE;
+
   data = calloc (1, sizeof (verify_data));
   data->max_tries = max_tries;
   data->pamh = pamh;
@@ -913,6 +963,12 @@ pam_sm_authenticate (pam_handle_t *pamh, int flags, int argc,
                 {
                   pam_syslog (pamh, LOG_DEBUG, "invalid debug value '%s', disabling", value);
                 }
+            }
+          else if (str_equal (argv[i], "prompt-first"))
+            {
+              prompt_first = true;
+              if (debug)
+                pam_syslog (pamh, LOG_DEBUG, "prompt-first enabled");
             }
           else if (str_has_prefix (argv[i], MAX_TRIES_MATCH) && strlen (argv[i]) > strlen (MAX_TRIES_MATCH))
             {

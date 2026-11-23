@@ -31,6 +31,26 @@ Rust stack frames cannot be unwound by the C unwinder. The current
 implementation never calls `pthread_cancel()` and never unwinds into
 application code, so it is safe with Rust-based PAM consumers too.
 
+The stdin multiplexing only works for terminal applications. A GUI
+locker such as swaylock never writes the password to stdin: it hands
+it to the module through the PAM conversation, and it only calls
+`pam_authenticate()` after the user presses Enter. With the default
+behaviour the module therefore cannot see the password and blocks for
+the full fingerprint timeout (30 s) before falling back to the
+password prompt. For such applications add the `prompt-first` option:
+
+auth    sufficient    pam_fprintd_grosshack.so prompt-first
+auth    sufficient    pam_unix.so try_first_pass nullok
+
+With `prompt-first` the module asks the conversation for the password
+before starting fingerprint verification. If a non-empty password is
+returned it is stored in `PAM_AUTHTOK` and the module returns
+`PAM_IGNORE`, so `pam_unix` verifies it immediately; an empty password
+means "fingerprint only" and verification proceeds as usual. Do not
+enable it for terminal applications (sudo, login): there the
+conversation blocks until the user types, which would prevent the
+fingerprint from being checked in parallel.
+
 To use this module, add the following lines to the appropriate files
 in /etc/pam.d/ (i.e. /etc/pam.d/system-auth for any use):
 
