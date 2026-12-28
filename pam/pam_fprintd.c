@@ -36,6 +36,8 @@
 #include <systemd/sd-bus.h>
 #include <systemd/sd-login.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/signalfd.h>
 #include <termios.h>
 
 #define PAM_SM_AUTH
@@ -199,6 +201,7 @@ typedef struct
   char         *driver;
 
   bool          stop_got_pw;
+  int           sigint_fd;
 } verify_data;
 
 static void
@@ -490,7 +493,7 @@ do_verify_inner (sd_bus *bus, verify_data *data)
             break;
           if (r == 0)
             {
-              struct pollfd fds[2];
+              struct pollfd fds[3];
               nfds_t nfds = 0;
 
               fds[nfds].fd = sd_bus_get_fd (bus);
@@ -506,6 +509,8 @@ do_verify_inner (sd_bus *bus, verify_data *data)
                   nfds++;
                 }
 
+              fds[nfds++] = (struct pollfd) { data->sigint_fd, POLLIN, 0 };
+
               if (debug)
                 {
                   pam_syslog (data->pamh, LOG_DEBUG,
@@ -520,6 +525,9 @@ do_verify_inner (sd_bus *bus, verify_data *data)
                   pam_syslog (data->pamh, LOG_ERR, "Error waiting for events: %d", errno);
                   return PAM_AUTHINFO_UNAVAIL;
                 }
+
+              if (fds[nfds - 1].revents & POLLIN)
+                return PAM_AUTHINFO_UNAVAIL;
 
               if (pw_fd >= 0 && nfds > 1 && (fds[1].revents & POLLIN))
                 {
@@ -676,7 +684,15 @@ do_verify (sd_bus *bus, verify_data *data)
 {
   struct termios saved_termios;
   bool termios_saved = false;
+  sigset_t sigint, saved_signals;
   int r;
+
+  /* Keep SIGINT pending until the terminal is restored. Blocking it also
+   * makes it visible to the signalfd if the application (sudo) ignores it. */
+  sigemptyset (&sigint);
+  sigaddset (&sigint, SIGINT);
+  sigprocmask (SIG_BLOCK, &sigint, &saved_signals);
+  data->sigint_fd = signalfd (-1, &sigint, SFD_CLOEXEC);
 
   if (prompt_first)
     {
@@ -711,6 +727,9 @@ do_verify (sd_bus *bus, verify_data *data)
        * typed input so it doesn't leak into the shell after authentication. */
       (void) tcsetattr (STDIN_FILENO, TCSAFLUSH, &saved_termios);
     }
+
+  close (data->sigint_fd);
+  sigprocmask (SIG_SETMASK, &saved_signals, NULL);
 
   return r;
 }
